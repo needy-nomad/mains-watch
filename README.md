@@ -16,14 +16,15 @@ Most home UPS units and inverters have no data port, so the PC cannot know that 
 
 | Sensor | Router | Meaning | Action |
 |---|---|---|---|
-| answers | | mains on | after 2 s of steady replies: unlock GPU clock, continue frozen jobs, restore normal CPU profile |
+| answers | | mains on | after 0.5 s of steady replies: unlock GPU clock, continue frozen jobs, restore normal CPU profile |
 | silent for 0.3 s | answers | mains off | freeze every GPU job, lock the GPU clock to its minimum, CPU power saver |
 | silent | silent | Wi-Fi or router problem | nothing (ambiguous) |
 | silent for `HIBERNATE_AFTER` | | long outage | hibernate once (off by default) |
 
 - **Freezing**: processes holding a CUDA context are suspended (`SIGSTOP` on Linux, `NtSuspendProcess` on Windows). Nothing is killed; memory stays allocated and work continues after resume. Jobs started during an outage are frozen too.
 - **150 W cap**: consumer cards have a hardware minimum power limit far above 150 W (for example 400 W on an RTX 5090), so `nvidia-smi -pl` cannot enforce it. A GPU with no running kernels idles at a few tens of watts, so freezing is what keeps it under the cap. The cap is checked, and a warning is logged if the card exceeds it while halted.
-- **Fast detection**: on Linux the sensor and router are pinged 100 times a second from one socket, and a cut is declared after 0.3 s of sensor silence (about 0.35 s from the cut to the GPU halting). The constant traffic also keeps the sensor's Wi-Fi from dozing. Use this when your UPS drops the PC within seconds. Windows, and `tcp:`/`http` sensors, use one probe per check instead (a miss then takes about 1 s).
+- **Fast detection**: on Linux the sensor and router are pinged 100 times a second from one socket, and a cut is declared after 0.3 s of sensor silence (about 0.35 s from the sensor going quiet to the GPU halting; the sensor's own power supply keeps it alive for a moment after the cut). The router must keep answering during that silence, so a hiccup of the PC's own Wi-Fi is not taken for a cut. The constant traffic also keeps the sensor's Wi-Fi from dozing. Windows, and `tcp:`/`http` sensors, use one probe per check instead, at most 5 a second (a miss then takes about 1 s).
+- **Blips**: a sensor that comes back within `BLIP_SECONDS` (30 s) cannot have lost power, because restarting takes it longer than that. Such a drop-out freezes the GPU only until the sensor has answered steadily for 0.5 s, and the dashboard counts it as a blip, not a power cut. Many blips mean the sensor or its Wi-Fi is unreliable; a wired sensor avoids them.
 - **Safe by default**: stopping the service always releases frozen jobs. If the watcher crashes or restarts mid-outage, the GPU stays frozen until the sensor answers again. A reused process id is never signalled.
 
 ## Requirements
@@ -73,7 +74,7 @@ Prefer no browser? `./install.sh 192.168.1.50` or `.\install.ps1 -SensorIp 192.1
 
 `http://127.0.0.1:8099` (also the "Mains Watch" entry in the app menu / Start menu). It is reachable only from this computer.
 
-- Current state, power cuts all time and today, total time without mains, GPU power, frozen jobs and history (kept across reboots).
+- Current state, power cuts all time and today, total time without mains, sensor blips, GPU power, frozen jobs and history (kept across reboots).
 - **Pause protection** for 1 hour, 8 hours or until you turn it back on. Use this for a broken, old or noisy sensor. While paused, a cut does not halt the GPU, a banner says so, and anything already frozen is released.
 - **Run restart check**: see below.
 - **Settings / change sensor** reopens the setup page.
@@ -110,7 +111,8 @@ Linux: `/etc/mains-watch.conf`. Windows: `C:\ProgramData\mains-watch\mains-watch
 | `SILENT_AFTER` | `0.3` | Fast ping: seconds of sensor silence that count as a missed check |
 | `FAST_PING` | `true` | Many pings a second from one socket (Linux). `false` = one `ping` per check |
 | `OUTAGE_CONFIRM` | `3` | Missed checks in a row before a cut is declared |
-| `RESTORE_CONFIRM` | `200` | Good checks in a row before power is considered back (200 x 0.01 s = 2 s) |
+| `RESTORE_AFTER` | `0.5` | Seconds of steady sensor replies before power is considered back |
+| `BLIP_SECONDS` | `30` | Outages shorter than this count as sensor blips, not power cuts |
 | `GPU_CAP_WATTS` | `150` | Cap checked while halted |
 | `GPU_LOCK_MHZ` | lowest supported | Graphics clock while halted |
 | `GPU_POLL_EVERY` | `10.0` | Seconds between GPU power readings (dashboard and cap check) |
@@ -122,6 +124,8 @@ Linux: `/etc/mains-watch.conf`. Windows: `C:\ProgramData\mains-watch\mains-watch
 ## Logs and uninstall
 
 Linux: `journalctl -u mains-watch -f`. Windows: `C:\ProgramData\mains-watch\mains-watch.log`.
+
+A detected cut is logged at critical priority, which journald writes to disk immediately, and each history event is flushed to disk as it happens. After a sudden power-off, `journalctl -u mains-watch -b -1 -p crit` therefore shows whether the cut was detected before the PC went down. Ordinary log lines from the last seconds can be lost.
 
 ```bash
 ./install.sh --uninstall        # Linux

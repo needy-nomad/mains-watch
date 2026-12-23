@@ -167,7 +167,7 @@ class FastPingDaemonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             env = dict(os.environ, PATH=f"{root / 'tests' / 'fakebin'}:{os.environ['PATH']}",
                        FAKE_GPU_DIR=d, MAINS_WATCH_CONF=f"{d}/none.conf", SENSOR_IP=sensor,
-                       ROUTER_IP="127.0.0.1", CHECK_EVERY=str(every), RESTORE_CONFIRM="2",
+                       ROUTER_IP="127.0.0.1", CHECK_EVERY=str(every),
                        STATE_FILE=f"{d}/s.json", EVENTS_FILE=f"{d}/e.jsonl",
                        PAUSE_FILE=f"{d}/p.json", DASHBOARD_PORT="0", PYTHONUNBUFFERED="1")
             try:
@@ -191,3 +191,23 @@ class FastPingDaemonTests(unittest.TestCase):
     def test_silent_sensor_halts_within_half_a_second(self):
         out = self.run_daemon("192.0.2.1", 0.01, 2)
         self.assertIn("Mains lost", out)
+
+
+class JournalTests(unittest.TestCase):
+    def test_lines_carry_their_priority(self):
+        import logging
+        import mains_watch as m
+        f = m.JournalFormatter("%(message)s")
+        rec = logging.LogRecord("x", logging.CRITICAL, __file__, 1, "Mains lost", None, None)
+        self.assertEqual(f.format(rec), "<2>Mains lost")    # critical: journald syncs it at once
+        rec.levelno = logging.INFO
+        self.assertEqual(f.format(rec), "<6>Mains lost")
+
+    def test_plain_lines_outside_systemd(self):
+        import os
+        import mains_watch as m
+        with mock.patch.dict(os.environ):
+            os.environ.pop("JOURNAL_STREAM", None)
+            self.assertFalse(m.to_journal())
+            os.environ["JOURNAL_STREAM"] = "1:2"                # someone else's stream
+            self.assertFalse(m.to_journal())

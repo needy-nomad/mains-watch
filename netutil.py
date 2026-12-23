@@ -76,6 +76,7 @@ class IcmpStream:
         self.hosts = [h for h in hosts if h]
         self.every = every
         self.last = {h: 0.0 for h in self.hosts}       # monotonic time of last reply
+        self.count = {h: 0 for h in self.hosts}        # replies received
         self._stop = threading.Event()
         self._sock = None
 
@@ -133,3 +134,4 @@ class IcmpStream:
                 continue
             if data[:1] == b"\x00" and host in self.last:  # type 0 = echo reply
                 self.last[host] = time.monotonic()
+                self.count[host] += 1

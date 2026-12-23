@@ -5,6 +5,7 @@ JSON-lines file by `record()`.
 """
 
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,8 @@ def record(path: str, event: str, **fields) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a") as fh:
             fh.write(json.dumps({"t": time.time(), "event": event, **fields}) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())               # on disk now: the PC may lose power any moment
     except OSError:
         pass
 
@@ -70,30 +73,57 @@ class Pause:
         return {"ok": True}
 
 
+_cache: dict = {}                       # path -> ((mtime, size), events)
+
+
 def read_events(path: str) -> list:
-    events = []
+    """All events, parsed again only when the file has changed (the dashboard asks every 2 s)."""
     try:
-        for line in Path(path).read_text().splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                pass
+        st = os.stat(path)
     except OSError:
-        pass
-    return events
+        return []
+    key = (st.st_mtime_ns, st.st_size)
+    if path not in _cache or _cache[path][0] != key:
+        events = []
+        try:
+            for line in Path(path).read_text().splitlines():
+                try:
+                    events.append(json.loads(line))
+                except ValueError:
+                    pass
+        except OSError:
+            pass
+        _cache[path] = (key, events)
+    return _cache[path][1]
 
 
-def summary(events: list, now: float) -> dict:
-    """Outage counts and total downtime. `restored` events carry the outage duration."""
+def summary(events: list, now: float, blip_s: float = 30.0, ongoing_since=None) -> dict:
+    """Power cuts, sensor blips and downtime. A `restored` event carries the outage duration.
+    An outage shorter than `blip_s` is a sensor blip, not a cut: after a real cut the sensor
+    has to reboot, which takes longer. Blips are counted but kept out of the history list."""
     midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
-    lost = [e for e in events if e["event"] == "lost"]
-    done = [e for e in events if e["event"] == "restored"]
+    cuts, blips, history = [], [], []
+    for e in events:
+        if e["event"] == "restored" and e.get("duration_s", 0) < blip_s:
+            blips.append(e)
+            if history and history[-1]["event"] == "lost":
+                history.pop()                   # its "power lost" line was the blip starting
+            continue
+        if e["event"] == "restored":
+            cuts.append(e)
+        history.append(e)
+    started = lambda e: e["t"] - e.get("duration_s", 0)
+    ongoing = ongoing_since is not None and now - ongoing_since >= blip_s
     return {
-        "outages_total": len(lost),
-        "outages_today": sum(e["t"] >= midnight for e in lost),
-        "downtime_total_s": sum(e.get("duration_s", 0) for e in done),
-        "longest_s": max((e.get("duration_s", 0) for e in done), default=0),
-        "recent": events[-30:][::-1],
+        "outages_total": len(cuts) + ongoing,
+        "outages_today": sum(started(e) >= midnight for e in cuts) + (ongoing and ongoing_since >= midnight),
+        "downtime_total_s": sum(e.get("duration_s", 0) for e in cuts),
+        "longest_s": max((e.get("duration_s", 0) for e in cuts), default=0),
+        "blips_total": len(blips),
+        "blips_today": sum(e["t"] >= midnight for e in blips),
+        "blip_frozen_s": round(sum(e.get("duration_s", 0) for e in blips), 1),
+        "blip_s": blip_s,
+        "recent": history[-30:][::-1],
     }
 
 
@@ -116,8 +146,10 @@ table{width:100%;border-collapse:collapse}td{padding:.3rem .2rem;border-top:1px 
 <div><div class=n id=tot>-</div><div class=l>power cuts, all time</div></div>
 <div><div class=n id=today>-</div><div class=l>today</div></div>
 <div><div class=n id=down>-</div><div class=l>total time without mains</div></div>
+<div><div class=n id=blips>-</div><div class=l>sensor blips today, <span id=blipall></span> all time</div></div>
 <div><div class=n id=gpu>-</div><div class=l>GPU power now (cap <span id=cap></span> W)</div></div>
 <div><div class=n id=frozen>-</div><div class=l>GPU jobs frozen</div></div>
+<div class=l id=blipnote style="grid-column:1/-1"></div>
 </div>
 <div class=card><b>Will it work after a restart?</b>
 <button onclick=runCheck()>Run restart check</button><div id=verdict style="margin:.6rem 0;font-weight:700"></div><table id=checks></table></div>
@@ -136,6 +168,8 @@ async function tick(){try{
  $('sub').textContent=d.on_battery?'since '+new Date(d.since*1000).toLocaleTimeString()+' ('+dur(Date.now()/1000-d.since)+')':'sensor '+d.sensor+' answering';
  $('tot').textContent=d.outages_total;$('today').textContent=d.outages_today;
  $('down').textContent=dur(d.downtime_total_s);
+ $('blips').textContent=d.blips_today;$('blipall').textContent=d.blips_total;
+ $('blipnote').textContent=d.blips_total?'Blip = the sensor was quiet for under '+d.blip_s+' s: too short for a real cut. The GPU still froze while each lasted ('+dur(d.blip_frozen_s)+' in total). Many blips mean the sensor or its Wi-Fi is unreliable.':'';
  $('gpu').textContent=d.gpu_watts==null?'n/a':Math.round(d.gpu_watts)+' W';
  $('cap').textContent=d.cap_watts;$('frozen').textContent=d.frozen;
  $('hist').innerHTML=d.recent.map(e=>'<tr><td>'+new Date(e.t*1000).toLocaleString()+'</td><td>'+
@@ -174,8 +208,9 @@ label{display:block;margin:.5rem 0}.err{color:#f87171}.ok{color:#4ade80}.hide{di
 <div class="card hide" id=s4><h2 id=h4>4. Settings</h2>
 <label>GPU power cap while on battery (W) <input id=cap type=number value=150></label>
 <label>Seconds between checks <input id=every type=number step=0.01 value=0.01></label>
+<label>Seconds of sensor silence that count as a missed check <input id=silent type=number step=0.05 value=0.3></label>
 <label>Missed checks before a power cut is declared <input id=confirm type=number value=3></label>
-<label>Good checks before power is considered back <input id=restore type=number value=200></label>
+<label>Seconds of steady replies before power is considered back <input id=restore type=number step=0.1 value=0.5></label>
 <label>Seconds between GPU power readings <input id=poll type=number step=1 value=10></label>
 <button id=save>Save and start</button><div id=m4 class=l></div></div>
 <script>
@@ -185,7 +220,7 @@ const busy=(b,m,t)=>{b.disabled=true;m.className='l';m.textContent=t};
 const fail=(b,m,t)=>{b.disabled=false;m.className='err';m.textContent=t};
 fetch('/api/setup/config').then(r=>r.json()).then(c=>{if(c.GPU_CAP_WATTS)$('cap').value=c.GPU_CAP_WATTS;
  if(c.CHECK_EVERY)$('every').value=c.CHECK_EVERY;if(c.OUTAGE_CONFIRM)$('confirm').value=c.OUTAGE_CONFIRM;
- if(c.RESTORE_CONFIRM)$('restore').value=c.RESTORE_CONFIRM;if(c.GPU_POLL_EVERY)$('poll').value=c.GPU_POLL_EVERY;
+ if(c.RESTORE_AFTER)$('restore').value=c.RESTORE_AFTER;if(c.SILENT_AFTER)$('silent').value=c.SILENT_AFTER;if(c.GPU_POLL_EVERY)$('poll').value=c.GPU_POLL_EVERY;
  if(c.SENSOR_IP){sensor=c.SENSOR_IP;$('h4').textContent='Settings (sensor '+sensor+')';$('s4').classList.remove('hide');$('save').textContent='Save settings'}});
 $('scan').onclick=async()=>{busy($('scan'),$('m1'),'Scanning, about 10 seconds...');
  const r=await post('/api/setup/scan');if(r.error)return fail($('scan'),$('m1'),r.error);
@@ -207,7 +242,7 @@ $('back').onclick=async()=>{busy($('back'),$('m3'),'Checking...');
    $('s4').classList.remove('hide');return}await new Promise(r=>setTimeout(r,2000))}
  fail($('back'),$('m3'),'Not back yet. Check it is plugged in and try again.')};
 $('save').onclick=async()=>{busy($('save'),$('m4'),'Saving...');
- const r=await post('/api/setup/save',{sensor,cap:$('cap').value,every:$('every').value,confirm:$('confirm').value,restore:$('restore').value,poll:$('poll').value});
+ const r=await post('/api/setup/save',{sensor,cap:$('cap').value,every:$('every').value,confirm:$('confirm').value,restore:$('restore').value,silent:$('silent').value,poll:$('poll').value});
  if(r.error)return fail($('save'),$('m4'),r.error);
  $('m4').className='l ok';$('m4').textContent='Saved. Restarting the service...';
  for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,1000));
@@ -216,14 +251,16 @@ $('save').onclick=async()=>{busy($('save'),$('m4'),'Saving...');
 </script>"""
 
 
-def serve(port: int, events_path: str, live: dict, setup=None, pause=None, check=None) -> None:
+def serve(port: int, events_path: str, live: dict, setup=None, pause=None, check=None,
+          blip_s: float = 30.0) -> None:
     """Run the dashboard in a background thread. `live` is updated by the main loop;
     `setup` is an onboard.Setup serving the /setup page."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/api/status":
-                body = json.dumps({**live, **summary(read_events(events_path), time.time())})
+                ongoing = live.get("since") if live.get("on_battery") else None
+                body = json.dumps({**live, **summary(read_events(events_path), time.time(), blip_s, ongoing)})
                 ctype = "application/json"
             elif self.path in ("/", "/index.html"):
                 body, ctype = PAGE, "text/html; charset=utf-8"

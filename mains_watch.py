@@ -18,7 +18,7 @@ Logic:
   * Sensor silent, router answers, for
     OUTAGE_CONFIRM checks in a row          -> mains is off: switch to power saver.
   * Sensor silent for HIBERNATE_AFTER s     -> hibernate (optional).
-  * Sensor answers again for RESTORE_CONFIRM checks -> restore normal performance.
+  * Sensor answers steadily for RESTORE_AFTER s  -> restore normal performance.
   * Sensor silent AND router silent         -> ambiguous (Wi-Fi/router problem),
                                                so no power-saver switch is made.
 
@@ -51,7 +51,9 @@ CHECK_EVERY = 0.01             # seconds between checks (0.01 = 100 a second)
 SILENT_AFTER = 0.3             # fast ping: sensor silent this long (s) counts as a miss
 FAST_PING = True               # many pings a second from one socket (Linux); off = one `ping` per check
 OUTAGE_CONFIRM = 3             # sensor misses in a row before "mains off"
-RESTORE_CONFIRM = 200          # sensor answers in a row before "mains back" (200 x 0.01 s = 2 s)
+RESTORE_AFTER = 0.5            # seconds of steady sensor replies before "mains back". Short is safe:
+                               # after a real cut the sensor has to reboot, which takes far longer
+BLIP_SECONDS = 30.0            # outages shorter than this are sensor blips, not power cuts
 HIBERNATE_AFTER = None         # seconds on battery before hibernating; None = never
 GPU_CAP_WATTS = 150            # GPU draw that must not be exceeded while on battery
 GPU_LOCK_MHZ = None            # graphics clock while halted; None = lowest supported
@@ -107,6 +109,50 @@ def silence_window(check_every: float, silent_after: float) -> float:
     return max(silent_after, 3 * check_every)
 
 
+class StreamCheck:
+    """Sensor and router verdicts from an IcmpStream, once per check.
+
+    The router only counts as answering if it kept replying *while* the sensor was silent.
+    Otherwise a hiccup of this PC's own Wi-Fi (both go quiet, then both come back) would look
+    like "sensor silent, router fine", which is a power cut."""
+
+    def __init__(self, stream, sensor: str, router: str, silent_after: float, every: float) -> None:
+        self.stream, self.sensor, self.router = stream, sensor, router
+        self.silent_after = silent_after
+        self.need = max(2, round(0.4 * silent_after / every))   # router replies during the silence
+        self._seen = None               # the sensor's last reply time, as seen by the last check
+        self._mark = 0                  # router reply count at that moment
+
+    def check(self) -> tuple:
+        last = self.stream.last.get(self.sensor)
+        if last != self._seen:          # the sensor replied since the last check
+            self._seen, self._mark = last, self.stream.count.get(self.router, 0)
+        sensor_ok = self.stream.alive(self.sensor, self.silent_after)
+        router_ok = (self.stream.alive(self.router, self.silent_after)
+                     and self.stream.count.get(self.router, 0) - self._mark >= self.need)
+        return sensor_ok, router_ok
+
+
+class JournalFormatter(logging.Formatter):
+    """Starts each line with its syslog priority ("<2>" = critical) for systemd's journal.
+    journald writes critical lines to disk at once; others can wait up to minutes."""
+    PRIORITY = {logging.CRITICAL: 2, logging.ERROR: 3, logging.WARNING: 4,
+                logging.INFO: 6, logging.DEBUG: 7}
+
+    def format(self, record: logging.LogRecord) -> str:
+        return "<%d>%s" % (self.PRIORITY.get(record.levelno, 6), super().format(record))
+
+
+def to_journal() -> bool:
+    """Is stderr connected to systemd's journal? systemd sets JOURNAL_STREAM to its device:inode."""
+    try:
+        dev, ino = os.environ["JOURNAL_STREAM"].split(":")
+        st = os.fstat(sys.stderr.fileno())
+        return (st.st_dev, st.st_ino) == (int(dev), int(ino))
+    except (KeyError, ValueError, OSError, AttributeError):
+        return False
+
+
 def run(cmd: list) -> None:
     try:
         subprocess.run(cmd, check=False, timeout=30)
@@ -143,22 +189,23 @@ class Watcher:
     def __init__(self, on_battery: bool = False, now: float = 0.0) -> None:
         self.on_battery = on_battery            # True when resuming after a restart mid-outage
         self.sensor_misses = 0
-        self.sensor_hits = 0
+        self.answering_since: Optional[float] = None   # start of the current run of sensor replies
         self.battery_since: Optional[float] = now if on_battery else None
         self.hibernated = False
 
     def step(self, sensor_ok: bool, router_ok: bool, now: float) -> Optional[str]:
         if sensor_ok:
             self.sensor_misses = 0
-            self.sensor_hits += 1
-            if self.on_battery and self.sensor_hits >= RESTORE_CONFIRM:
+            if self.answering_since is None:
+                self.answering_since = now
+            if self.on_battery and now - self.answering_since >= RESTORE_AFTER:
                 self.on_battery = False
                 self.battery_since = None
                 self.hibernated = False
                 return "NORMAL"
             return None
 
-        self.sensor_hits = 0
+        self.answering_since = None
         self.sensor_misses += 1
 
         if self.on_battery:
@@ -190,7 +237,7 @@ def load_config(path: str) -> None:
     except OSError:
         pass
     g = globals()
-    for key in ("SENSOR_IP", "ROUTER_IP", "CHECK_EVERY", "SILENT_AFTER", "FAST_PING", "OUTAGE_CONFIRM", "RESTORE_CONFIRM",
+    for key in ("SENSOR_IP", "ROUTER_IP", "CHECK_EVERY", "SILENT_AFTER", "FAST_PING", "OUTAGE_CONFIRM", "RESTORE_AFTER", "BLIP_SECONDS",
                 "HIBERNATE_AFTER", "SENSOR_CHECK", "GPU_CAP_WATTS", "GPU_LOCK_MHZ", "GPU_POLL_EVERY", "STATE_FILE", "PAUSE_FILE", "EVENTS_FILE", "DASHBOARD_PORT", "LOG_FILE"):
         raw = os.environ.get(key, values.get(key))
         if raw is None:
@@ -220,6 +267,8 @@ def main() -> None:
         GpuGuard(STATE_FILE).resume()
         return
     handlers = [logging.StreamHandler()] if sys.stderr is not None else []   # pythonw has no console
+    if handlers and to_journal():
+        handlers[0].setFormatter(JournalFormatter("%(asctime)s %(levelname)s %(message)s"))
     if LOG_FILE:
         os.makedirs(os.path.dirname(LOG_FILE) or ".", exist_ok=True)
         handlers.append(logging.FileHandler(LOG_FILE))
@@ -239,7 +288,8 @@ def main() -> None:
                pause_file=PAUSE_FILE, events_file=EVENTS_FILE, state_file=STATE_FILE)
     if DASHBOARD_PORT:
         try:
-            serve(DASHBOARD_PORT, EVENTS_FILE, live, setup, pause, lambda: selfcheck.verdict(selfcheck.run(cfg, probe, ping)))
+            serve(DASHBOARD_PORT, EVENTS_FILE, live, setup, pause,
+                  lambda: selfcheck.verdict(selfcheck.run(cfg, probe, ping)), blip_s=BLIP_SECONDS)
         except OSError as exc:
             logging.warning("dashboard not started: %s", exc)
     if not SENSOR_IP:
@@ -269,24 +319,21 @@ def main() -> None:
     live.update(on_battery=watcher.on_battery, since=time.time() if watcher.on_battery else None)
 
     def power_saver() -> None:
+        # Critical: journald writes it to disk at once, so it survives the PC losing power.
+        logging.critical("Mains lost: halting GPU, switching to power saver")
         live.update(on_battery=True, since=time.time())
-        record(EVENTS_FILE, "lost")
         if gpu:
             gpu.halt()                          # first: this is the urgent part
+        record(EVENTS_FILE, "lost")             # after the halt: this write waits for the disk
         set_power_saver()
 
     def normal() -> None:
-        record(EVENTS_FILE, "restored", duration_s=round(time.time() - (live["since"] or time.time())))
+        lasted = time.time() - (live["since"] or time.time())
+        record(EVENTS_FILE, "restored", duration_s=round(lasted, 1))
         live.update(on_battery=False, since=None)
         if gpu:
             gpu.resume()
         set_normal()
-
-    actions = {
-        "POWER_SAVER": ("Mains lost: halting GPU, switching to power saver", power_saver),
-        "NORMAL": ("Mains back: resuming GPU, restoring normal performance", normal),
-        "HIBERNATE": ("Mains off too long: hibernating", hibernate),
-    }
 
     def leave(code: int) -> None:
         # Never leave processes frozen behind a dead watcher.
@@ -305,16 +352,18 @@ def main() -> None:
         gpu.resume()                            # stale state with nothing to hold it
 
     pool = ThreadPoolExecutor(max_workers=2)
-    stream = None
+    fast = None
     if FAST_PING and SENSOR_CHECK.strip() == "ping":
         stream = IcmpStream([SENSOR_IP, router_ip], CHECK_EVERY)
         silent_after = silence_window(CHECK_EVERY, SILENT_AFTER)
         if stream.start():
+            fast = StreamCheck(stream, SENSOR_IP, router_ip, silent_after, CHECK_EVERY)
             logging.info("Fast ping: %g checks a second, a cut is %.2f s of sensor silence",
                          round(1 / CHECK_EVERY, 2), silent_after)
         else:
-            stream = None
             logging.info("Fast ping unavailable here: using one ping per check")
+    # Without fast ping every check starts processes or connections: at most 5 checks a second.
+    every = CHECK_EVERY if fast else max(CHECK_EVERY, 0.2)
     last_sweep = 0.0                            # when late GPU starters were last looked for
     was_paused = False
     last_power = 0.0                            # when the GPU power was last read (monotonic)
@@ -334,26 +383,31 @@ def main() -> None:
                 watcher = Watcher()
             live.update(paused=True, paused_until=None if until == float("inf") else until,
                         on_battery=False, since=None)
-            EXIT.wait(max(0.0, CHECK_EVERY - (time.monotonic() - started)))
+            EXIT.wait(0.5)                      # nothing to watch closely while paused
             continue
         if was_paused:
             logging.info("Protection back on")
             record(EVENTS_FILE, "unpaused")
             was_paused = False
             live.update(paused=False, paused_until=None)
-        if stream:
-            sensor_ok = stream.alive(SENSOR_IP, silent_after)
-            router_ok = stream.alive(router_ip, max(1.0, silent_after))
+        if fast:
+            sensor_ok, router_ok = fast.check()
         else:   # ping both at once so a miss costs one timeout, not two
             f_sensor, f_router = pool.submit(probe, SENSOR_IP, SENSOR_CHECK), pool.submit(ping, router_ip)
             sensor_ok = f_sensor.result()
             router_ok = True if sensor_ok else f_router.result()
 
         action = watcher.step(sensor_ok, router_ok, time.monotonic())
-        if action:
-            message, do_it = actions[action]
-            logging.info(message)
-            do_it()
+        if action == "POWER_SAVER":
+            power_saver()
+        elif action == "NORMAL":
+            lasted = time.time() - (live["since"] or time.time())
+            logging.info("Mains back after %.1f s: resuming GPU, restoring normal performance%s", lasted,
+                         " (a sensor blip: too short for a real cut)" if lasted < BLIP_SECONDS else "")
+            normal()
+        elif action == "HIBERNATE":
+            logging.critical("Mains off too long: hibernating")
+            hibernate()
         if gpu:
             read_power = time.monotonic() - last_power >= GPU_POLL_EVERY
             if watcher.on_battery and not action and time.monotonic() - last_sweep >= 0.5:
@@ -367,7 +421,7 @@ def main() -> None:
                 if watcher.on_battery and w is not None:
                     logging.info("on battery, GPU %.0f W", w)
             live["frozen"] = len(gpu.stopped)
-        EXIT.wait(max(0.0, CHECK_EVERY - (time.monotonic() - started)))
+        EXIT.wait(max(0.0, every - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":

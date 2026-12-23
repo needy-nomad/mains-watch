@@ -91,17 +91,19 @@ class Setup:
         try:
             sensor = str(data["sensor"]).strip()
             cap, every, confirm = float(data["cap"]), float(data["every"]), int(data["confirm"])
-            restore, poll = int(data.get("restore", 2)), float(data.get("poll", 10))
+            restore, poll = float(data.get("restore", 0.5)), float(data.get("poll", 10))
+            silent = float(data.get("silent", 0.3))
         except (KeyError, ValueError, TypeError):
             return {"error": "Invalid values."}
         if not self._valid_ip(sensor) or sensor in self._ignore():
             return {"error": "Sensor must be a valid IPv4 address, not the router or this PC."}
         if not (50 <= cap <= 600 and 0.01 <= every <= 60 and 1 <= confirm <= 1000
-                and 1 <= restore <= 6000 and 1 <= poll <= 300):
-            return {"error": "Out of range: cap 50-600 W, interval 0.01-60 s, misses 1-1000, good checks 1-6000, GPU reading 1-300 s."}
+                and 0 <= restore <= 600 and 1 <= poll <= 300 and 0.05 <= silent <= 30):
+            return {"error": "Out of range: cap 50-600 W, interval 0.01-60 s, misses 1-1000, "
+                             "restore 0-600 s, GPU reading 1-300 s, silence 0.05-30 s."}
         for key, value in (("SENSOR_IP", sensor), ("GPU_CAP_WATTS", cap), ("CHECK_EVERY", every),
-                           ("OUTAGE_CONFIRM", confirm), ("RESTORE_CONFIRM", restore),
-                           ("GPU_POLL_EVERY", poll)):
+                           ("OUTAGE_CONFIRM", confirm), ("RESTORE_AFTER", restore),
+                           ("SILENT_AFTER", silent), ("GPU_POLL_EVERY", poll)):
             set_key(self.conf, key, value)
         threading.Timer(1.0, self.restart).start()  # systemd brings us back with the new config
         return {"ok": True}

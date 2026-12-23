@@ -50,12 +50,13 @@ class DaemonTests(unittest.TestCase):
         self.work.wait()
         self.tmp.cleanup()
 
-    def start(self):
+    def start(self, **extra):
         env = dict(os.environ, PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}",
                    FAKE_GPU_DIR=str(self.d / "gpu"), FAKE_NET_DIR=str(self.d / "net"),
                    MAINS_WATCH_CONF=str(self.d / "none.conf"), SENSOR_IP=SENSOR,
-                   ROUTER_IP=ROUTER, CHECK_EVERY="0.2", FAST_PING="0", RESTORE_CONFIRM="2", STATE_FILE=str(self.d / "state.json"),
+                   ROUTER_IP=ROUTER, CHECK_EVERY="0.2", FAST_PING="0", BLIP_SECONDS="0", STATE_FILE=str(self.d / "state.json"),
                    EVENTS_FILE=str(self.d / "events.jsonl"), PAUSE_FILE=str(self.d / "pause.json"), GPU_POLL_EVERY="10", DASHBOARD_PORT=str(self.port))
+        env.update(extra)
         self.daemon = subprocess.Popen([sys.executable, str(ROOT / "mains_watch.py")], env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -182,6 +183,20 @@ class DaemonTests(unittest.TestCase):
         time.sleep(1.0)
         self.assertGreaterEqual(calls.read_text().count("compute-apps") - before, 2)
         self.assertLessEqual(calls.read_text().count("power.draw"), 2)
+
+    def test_short_outage_is_a_blip_not_a_cut(self):
+        self.start(BLIP_SECONDS="30")
+        self.wait_for(lambda: self.api().get("blips_total") == 0)
+        self.sensor_up(False)
+        self.wait_for(lambda: self.api()["frozen"] == 1)
+        self.sensor_up(True)
+        self.wait_for(lambda: not self.api()["on_battery"] and self.api()["blips_total"] == 1)
+        d = self.api()
+        self.assertEqual(d["outages_total"], 0)
+        self.assertEqual(d["recent"], [])                  # blips stay out of the history list
+        self.daemon.terminate()
+        self.daemon.wait(timeout=5)
+        self.assertIn("a sensor blip", self._log())
 
     def test_router_down_too_is_not_an_outage(self):
         self.start()
