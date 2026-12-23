@@ -47,9 +47,11 @@ from typing import Optional
 SENSOR_CHECK = "ping"          # how the sensor is probed: ping | tcp:<port> | http://host/path
 SENSOR_IP = ""                 # Wi-Fi device on a non-UPS socket (DHCP-reserved). Required.
 ROUTER_IP = ""                 # router / gateway on backup power; "" = default gateway
-CHECK_EVERY = 1.0              # seconds between checks
+CHECK_EVERY = 0.01             # seconds between checks (0.01 = 100 a second)
+SILENT_AFTER = 0.3             # fast ping: sensor silent this long (s) counts as a miss
+FAST_PING = True               # many pings a second from one socket (Linux); off = one `ping` per check
 OUTAGE_CONFIRM = 3             # sensor misses in a row before "mains off"
-RESTORE_CONFIRM = 2            # sensor answers in a row before "mains back"
+RESTORE_CONFIRM = 200          # sensor answers in a row before "mains back" (200 x 0.01 s = 2 s)
 HIBERNATE_AFTER = None         # seconds on battery before hibernating; None = never
 GPU_CAP_WATTS = 150            # GPU draw that must not be exceeded while on battery
 GPU_LOCK_MHZ = None            # graphics clock while halted; None = lowest supported
@@ -73,7 +75,7 @@ LOG_FILE = None                # extra log file; journald already captures stdou
 IS_WINDOWS = platform.system() == "Windows"
 EXIT = threading.Event()        # set to leave the main loop cleanly (setup page uses it to restart)
 
-from netutil import default_gateway, ping  # noqa: E402
+from netutil import IcmpStream, default_gateway, ping  # noqa: E402
 
 
 def probe(ip: str, method: str) -> bool:
@@ -182,7 +184,7 @@ def load_config(path: str) -> None:
     except OSError:
         pass
     g = globals()
-    for key in ("SENSOR_IP", "ROUTER_IP", "CHECK_EVERY", "OUTAGE_CONFIRM", "RESTORE_CONFIRM",
+    for key in ("SENSOR_IP", "ROUTER_IP", "CHECK_EVERY", "SILENT_AFTER", "FAST_PING", "OUTAGE_CONFIRM", "RESTORE_CONFIRM",
                 "HIBERNATE_AFTER", "SENSOR_CHECK", "GPU_CAP_WATTS", "GPU_LOCK_MHZ", "GPU_POLL_EVERY", "STATE_FILE", "PAUSE_FILE", "EVENTS_FILE", "DASHBOARD_PORT", "LOG_FILE"):
         raw = os.environ.get(key, values.get(key))
         if raw is None:
@@ -192,6 +194,8 @@ def load_config(path: str) -> None:
             g[key] = None if not isinstance(default, str) or key == "LOG_FILE" else ""
         elif isinstance(default, str):
             g[key] = raw
+        elif isinstance(default, bool):
+            g[key] = raw.lower() in ("1", "true", "yes", "on")
         else:                                   # numeric; "150.0" is fine for an int setting
             try:
                 num = float(raw)
@@ -295,6 +299,16 @@ def main() -> None:
         gpu.resume()                            # stale state with nothing to hold it
 
     pool = ThreadPoolExecutor(max_workers=2)
+    stream = None
+    if FAST_PING and SENSOR_CHECK.strip() == "ping":
+        stream = IcmpStream([SENSOR_IP, router_ip], CHECK_EVERY)
+        if stream.start():
+            logging.info("Fast ping: %d checks a second, a cut is %.2f s of sensor silence",
+                         round(1 / CHECK_EVERY), SILENT_AFTER)
+        else:
+            stream = None
+            logging.info("Fast ping unavailable here: using one ping per check")
+    last_sweep = 0.0                            # when late GPU starters were last looked for
     was_paused = False
     last_power = 0.0                            # when the GPU power was last read (monotonic)
     while True:
@@ -320,10 +334,13 @@ def main() -> None:
             record(EVENTS_FILE, "unpaused")
             was_paused = False
             live.update(paused=False, paused_until=None)
-        # Ping both at once so a miss costs one timeout, not two.
-        f_sensor, f_router = pool.submit(probe, SENSOR_IP, SENSOR_CHECK), pool.submit(ping, router_ip)
-        sensor_ok = f_sensor.result()
-        router_ok = True if sensor_ok else f_router.result()
+        if stream:
+            sensor_ok = stream.alive(SENSOR_IP, SILENT_AFTER)
+            router_ok = stream.alive(router_ip, max(1.0, SILENT_AFTER))
+        else:   # ping both at once so a miss costs one timeout, not two
+            f_sensor, f_router = pool.submit(probe, SENSOR_IP, SENSOR_CHECK), pool.submit(ping, router_ip)
+            sensor_ok = f_sensor.result()
+            router_ok = True if sensor_ok else f_router.result()
 
         action = watcher.step(sensor_ok, router_ok, time.monotonic())
         if action:
@@ -332,8 +349,9 @@ def main() -> None:
             do_it()
         if gpu:
             read_power = time.monotonic() - last_power >= GPU_POLL_EVERY
-            if watcher.on_battery and not action:
-                w = gpu.enforce(read_power)     # every cycle: freeze jobs started during the outage
+            if watcher.on_battery and not action and time.monotonic() - last_sweep >= 0.5:
+                last_sweep = time.monotonic()   # twice a second: freeze jobs started during the outage
+                w = gpu.enforce(read_power)
             else:
                 w = gpu.power_draw() if read_power else None
             if read_power:

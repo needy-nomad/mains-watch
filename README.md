@@ -16,13 +16,14 @@ Most home UPS units and inverters have no data port, so the PC cannot know that 
 
 | Sensor | Router | Meaning | Action |
 |---|---|---|---|
-| answers | | mains on | after 2 good checks: unlock GPU clock, continue frozen jobs, restore normal CPU profile |
-| silent for 3 checks | answers | mains off | freeze every GPU job, lock the GPU clock to its minimum, CPU power saver |
+| answers | | mains on | after 2 s of steady replies: unlock GPU clock, continue frozen jobs, restore normal CPU profile |
+| silent for 0.3 s | answers | mains off | freeze every GPU job, lock the GPU clock to its minimum, CPU power saver |
 | silent | silent | Wi-Fi or router problem | nothing (ambiguous) |
 | silent for `HIBERNATE_AFTER` | | long outage | hibernate once (off by default) |
 
 - **Freezing**: processes holding a CUDA context are suspended (`SIGSTOP` on Linux, `NtSuspendProcess` on Windows). Nothing is killed; memory stays allocated and work continues after resume. Jobs started during an outage are frozen too.
 - **150 W cap**: consumer cards have a hardware minimum power limit far above 150 W (for example 400 W on an RTX 5090), so `nvidia-smi -pl` cannot enforce it. A GPU with no running kernels idles at a few tens of watts, so freezing is what keeps it under the cap. The cap is checked, and a warning is logged if the card exceeds it while halted.
+- **Fast detection**: on Linux the sensor and router are pinged 100 times a second from one socket, and a cut is declared after 0.3 s of sensor silence (about 0.35 s from the cut to the GPU halting). The constant traffic also keeps the sensor's Wi-Fi from dozing. Use this when your UPS drops the PC within seconds. Windows, and `tcp:`/`http` sensors, use one probe per check instead (a miss then takes about 1 s).
 - **Safe by default**: stopping the service always releases frozen jobs. If the watcher crashes or restarts mid-outage, the GPU stays frozen until the sensor answers again. A reused process id is never signalled.
 
 ## Requirements
@@ -105,9 +106,11 @@ Linux: `/etc/mains-watch.conf`. Windows: `C:\ProgramData\mains-watch\mains-watch
 | `SENSOR_IP` | (set by setup) | Address of the sensor |
 | `SENSOR_CHECK` | `ping` | How to probe the sensor: `ping`, `tcp:<port>`, or an `http://host/path` URL (any reply counts) |
 | `ROUTER_IP` | default gateway | Router that stays up during a cut |
-| `CHECK_EVERY` | `1.0` | Seconds between checks |
+| `CHECK_EVERY` | `0.01` | Seconds between checks (0.01 = 100 a second) |
+| `SILENT_AFTER` | `0.3` | Fast ping: seconds of sensor silence that count as a missed check |
+| `FAST_PING` | `true` | Many pings a second from one socket (Linux). `false` = one `ping` per check |
 | `OUTAGE_CONFIRM` | `3` | Missed checks in a row before a cut is declared |
-| `RESTORE_CONFIRM` | `2` | Good checks in a row before power is considered back |
+| `RESTORE_CONFIRM` | `200` | Good checks in a row before power is considered back (200 x 0.01 s = 2 s) |
 | `GPU_CAP_WATTS` | `150` | Cap checked while halted |
 | `GPU_LOCK_MHZ` | lowest supported | Graphics clock while halted |
 | `GPU_POLL_EVERY` | `10.0` | Seconds between GPU power readings (dashboard and cap check) |

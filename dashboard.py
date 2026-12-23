@@ -173,9 +173,9 @@ label{display:block;margin:.5rem 0}.err{color:#f87171}.ok{color:#4ade80}.hide{di
 <p>Sensor: <b id=ip></b></p><button id=back>I have plugged it back in</button><div id=m3 class=l></div></div>
 <div class="card hide" id=s4><h2 id=h4>4. Settings</h2>
 <label>GPU power cap while on battery (W) <input id=cap type=number value=150></label>
-<label>Seconds between checks <input id=every type=number step=0.1 value=1></label>
+<label>Seconds between checks <input id=every type=number step=0.01 value=0.01></label>
 <label>Missed checks before a power cut is declared <input id=confirm type=number value=3></label>
-<label>Good checks before power is considered back <input id=restore type=number value=2></label>
+<label>Good checks before power is considered back <input id=restore type=number value=200></label>
 <label>Seconds between GPU power readings <input id=poll type=number step=1 value=10></label>
 <button id=save>Save and start</button><div id=m4 class=l></div></div>
 <script>

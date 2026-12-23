@@ -138,3 +138,23 @@ class SelfcheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IcmpStreamTests(unittest.TestCase):
+    def test_tracks_replies_and_silence(self):
+        import time
+        stream = netutil.IcmpStream(["127.0.0.1", "192.0.2.1"], 0.01)   # 192.0.2.1: TEST-NET, never answers
+        if not stream.start():
+            self.skipTest("unprivileged ICMP sockets not allowed here")
+        try:
+            self.assertTrue(stream.alive("192.0.2.1", 0.3))                 # grace period at start
+            time.sleep(0.5)
+            self.assertTrue(stream.alive("127.0.0.1", 0.1))
+            self.assertFalse(stream.alive("192.0.2.1", 0.3))
+            replies_at = stream.last["127.0.0.1"]
+            time.sleep(0.1)
+            self.assertGreater(stream.last["127.0.0.1"], replies_at)     # still streaming
+        finally:
+            stream.stop()
+        time.sleep(0.3)
+        self.assertFalse(stream.alive("127.0.0.1", 0.1))                 # stopped = silent

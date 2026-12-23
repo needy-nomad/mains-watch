@@ -54,7 +54,7 @@ class DaemonTests(unittest.TestCase):
         env = dict(os.environ, PATH=f"{HERE / 'fakebin'}:{os.environ['PATH']}",
                    FAKE_GPU_DIR=str(self.d / "gpu"), FAKE_NET_DIR=str(self.d / "net"),
                    MAINS_WATCH_CONF=str(self.d / "none.conf"), SENSOR_IP=SENSOR,
-                   ROUTER_IP=ROUTER, CHECK_EVERY="0.2", STATE_FILE=str(self.d / "state.json"),
+                   ROUTER_IP=ROUTER, CHECK_EVERY="0.2", FAST_PING="0", RESTORE_CONFIRM="2", STATE_FILE=str(self.d / "state.json"),
                    EVENTS_FILE=str(self.d / "events.jsonl"), PAUSE_FILE=str(self.d / "pause.json"), GPU_POLL_EVERY="10", DASHBOARD_PORT=str(self.port))
         self.daemon = subprocess.Popen([sys.executable, str(ROOT / "mains_watch.py")], env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -176,11 +176,11 @@ class DaemonTests(unittest.TestCase):
         time.sleep(3.0)                                        # ~15 cycles
         self.assertLessEqual(calls.read_text().count("power.draw"), 1)
         self.assertEqual(self.api()["gpu_watts"], 30.0)
-        self.sensor_up(False)                                  # on battery: sweeps still every cycle
+        self.sensor_up(False)                                  # on battery: sweeps twice a second
         self.wait_for(lambda: pstate(self.work.pid) == "T")
         before = calls.read_text().count("compute-apps")
         time.sleep(1.0)
-        self.assertGreaterEqual(calls.read_text().count("compute-apps") - before, 3)
+        self.assertGreaterEqual(calls.read_text().count("compute-apps") - before, 2)
         self.assertLessEqual(calls.read_text().count("power.draw"), 2)
 
     def test_router_down_too_is_not_an_outage(self):

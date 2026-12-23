@@ -9,6 +9,7 @@ import mains_watch as m  # noqa: E402
 
 def run_seq(seq, hibernate_after=600):
     m.HIBERNATE_AFTER = hibernate_after
+    m.OUTAGE_CONFIRM, m.RESTORE_CONFIRM = 3, 2      # these tests are written for 3 misses / 2 hits
     w = m.Watcher()
     out, t = [], 0.0
     for sensor, router in seq:
