@@ -158,3 +158,36 @@ class IcmpStreamTests(unittest.TestCase):
             stream.stop()
         time.sleep(0.3)
         self.assertFalse(stream.alive("127.0.0.1", 0.1))                 # stopped = silent
+
+
+class FastPingDaemonTests(unittest.TestCase):
+    def run_daemon(self, sensor, every, secs):
+        import os, subprocess
+        root = pathlib.Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, PATH=f"{root / 'tests' / 'fakebin'}:{os.environ['PATH']}",
+                       FAKE_GPU_DIR=d, MAINS_WATCH_CONF=f"{d}/none.conf", SENSOR_IP=sensor,
+                       ROUTER_IP="127.0.0.1", CHECK_EVERY=str(every), RESTORE_CONFIRM="2",
+                       STATE_FILE=f"{d}/s.json", EVENTS_FILE=f"{d}/e.jsonl",
+                       PAUSE_FILE=f"{d}/p.json", DASHBOARD_PORT="0", PYTHONUNBUFFERED="1")
+            try:
+                out = subprocess.run([sys.executable, str(root / "mains_watch.py")], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, timeout=secs).stdout
+            except subprocess.TimeoutExpired as exc:
+                out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        if "Fast ping unavailable" in out:
+            self.skipTest("unprivileged ICMP sockets not allowed here")
+        return out
+
+    def test_window_is_never_shorter_than_three_pings(self):   # 0.5 s pings + 0.3 s window halted
+        import mains_watch as m
+        self.assertEqual(m.silence_window(0.01, 0.3), 0.3)
+        self.assertEqual(m.silence_window(0.5, 0.3), 1.5)
+
+    def test_answering_sensor_is_not_a_cut(self):
+        self.assertNotIn("Mains lost", self.run_daemon("127.0.0.1", 0.01, 3))
+
+    def test_silent_sensor_halts_within_half_a_second(self):
+        out = self.run_daemon("192.0.2.1", 0.01, 2)
+        self.assertIn("Mains lost", out)

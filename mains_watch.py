@@ -101,6 +101,12 @@ def probe(ip: str, method: str) -> bool:
     return ping(ip)
 
 
+def silence_window(check_every: float, silent_after: float) -> float:
+    """Sensor silence (s) that counts as a miss. Never shorter than 3 pings apart: with slow
+    pings a sleepy Wi-Fi device answers late, and a short window would call that a cut."""
+    return max(silent_after, 3 * check_every)
+
+
 def run(cmd: list) -> None:
     try:
         subprocess.run(cmd, check=False, timeout=30)
@@ -302,9 +308,10 @@ def main() -> None:
     stream = None
     if FAST_PING and SENSOR_CHECK.strip() == "ping":
         stream = IcmpStream([SENSOR_IP, router_ip], CHECK_EVERY)
+        silent_after = silence_window(CHECK_EVERY, SILENT_AFTER)
         if stream.start():
-            logging.info("Fast ping: %d checks a second, a cut is %.2f s of sensor silence",
-                         round(1 / CHECK_EVERY), SILENT_AFTER)
+            logging.info("Fast ping: %g checks a second, a cut is %.2f s of sensor silence",
+                         round(1 / CHECK_EVERY, 2), silent_after)
         else:
             stream = None
             logging.info("Fast ping unavailable here: using one ping per check")
@@ -335,8 +342,8 @@ def main() -> None:
             was_paused = False
             live.update(paused=False, paused_until=None)
         if stream:
-            sensor_ok = stream.alive(SENSOR_IP, SILENT_AFTER)
-            router_ok = stream.alive(router_ip, max(1.0, SILENT_AFTER))
+            sensor_ok = stream.alive(SENSOR_IP, silent_after)
+            router_ok = stream.alive(router_ip, max(1.0, silent_after))
         else:   # ping both at once so a miss costs one timeout, not two
             f_sensor, f_router = pool.submit(probe, SENSOR_IP, SENSOR_CHECK), pool.submit(ping, router_ip)
             sensor_ok = f_sensor.result()
