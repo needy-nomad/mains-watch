@@ -28,6 +28,12 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(s["blip_frozen_s"], 2.8)
         self.assertEqual([e["event"] for e in s["recent"]], ["paused", "restored", "lost"])
 
+    def test_outage_cut_short_by_a_restart_leaves_no_stray_line(self):
+        now = time.time()
+        events = [ev(now - 90, "lost"),                                   # watcher restarted here
+                  ev(now - 50, "lost"), ev(now - 49, "restored", duration_s=1.0)]
+        self.assertEqual(dashboard.summary(events, now, 30)["recent"], [])
+
     def test_ongoing_outage_counts_once_it_outlasts_a_blip(self):
         now = time.time()
         events = [ev(now - 40, "lost")]

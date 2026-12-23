@@ -109,6 +109,8 @@ def summary(events: list, now: float, blip_s: float = 30.0, ongoing_since=None) 
             if history and history[-1]["event"] == "lost":
                 history.pop()                   # its "power lost" line was the blip starting
             continue
+        if e["event"] == "lost" and history and history[-1]["event"] == "lost":
+            history.pop()                       # never closed: the watcher restarted mid-outage
         if e["event"] == "restored":
             cuts.append(e)
         history.append(e)
